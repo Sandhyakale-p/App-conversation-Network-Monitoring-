@@ -1,0 +1,524 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NetGuard: Network Monitoring and Intrusion Detection System</title>
+<style>
+:root { color-scheme: light; --ink:#17212b; --muted:#64748b; --line:#d8e0e8; --accent:#0e7490; }
+* { box-sizing:border-box; }
+body { margin:0; background:#eef2f6; color:var(--ink); font:16px/1.6 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+header { background:#10202e; color:#fff; padding:28px 20px; }
+header .wrap, main { max-width:1000px; margin:auto; }
+h1 { margin:0 0 6px; font-size:clamp(1.5rem,4vw,2.2rem); line-height:1.2; }
+header p { margin:0; color:#cbd5e1; }
+main { padding:24px 16px 48px; }
+.page { background:#fff; border:1px solid var(--line); border-radius:12px; padding:28px; margin:0 0 22px; box-shadow:0 3px 14px #0f172a0b; }
+.page-label { color:var(--muted); font-size:.8rem; font-weight:700; text-transform:uppercase; letter-spacing:.08em; margin-bottom:14px; }
+.page-text { white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; margin:0; }
+.source { white-space:pre-wrap; overflow-wrap:anywhere; tab-size:4; margin:0; padding:18px; border-radius:8px; background:#101923; color:#e2e8f0; font:13px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace; overflow-x:auto; }
+footer { text-align:center; color:var(--muted); padding:0 16px 30px; font-size:.9rem; }
+@media (max-width:600px) { .page { padding:18px; } .source { font-size:12px; padding:12px; } }
+@media print { body { background:#fff; } .page { box-shadow:none; break-after:page; } }
+</style>
+</head>
+<body>
+<header><div class="wrap">
+<h1>NetGuard: Network Monitoring and Intrusion Detection System</h1>
+<p>Project documentation and source code</p>
+</div></header>
+<main>
+<section class="page"><div class="page-label">Page 1 of 10</div><pre class="page-text">1
+NetGuard: Network Monitoring and Intrusion Detection
+System
+1. Overview
+NetGuard is a web application built with Python and Flask. It monitors network traffic, applies rules to detect
+suspicious activity, logs traffic and alerts to SQLite, and shows them on a live dashboard. Demo mode uses
+simulated traffic; live mode captures packets with Scapy.
+2. Detection rules
+Rule
+Trigger
+Port scan
+15 or more different TCP ports from one source to one host within 10 seconds
+Brute force
+8 or more new connections to FTP, SSH, Telnet or RDP within 60 seconds
+Watchlisted IP
+Any packet from an address given with --watch
+3. How to run
+Unzip netguard.zip, open a terminal in the netguard folder and type:
+python3 -m venv .venv
+source .venv/bin/activate      # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+python app.py
+Then open http://127.0.0.1:5000. For live capture on Linux:
+sudo .venv/bin/python app.py --live --interface eth0
+Only monitor networks you own or have written permission to monitor.
+</pre></section>
+<section class="page"><div class="page-label">Page 2 of 10</div><pre class="page-text">2
+4. Dashboard (demo mode, simulated traffic)
+5. Testing
+• 7 automated tests passed: port scan, brute force, normal traffic, slow probing, ignored replies and
+retransmissions, watchlist, and logging, API and export.
+• A one-minute demo run raised alerts for both the simulated port scan and brute force.
+• In-memory processing handled about 228,000 simulated packets per second. This is not a measure of
+network capture performance.
+• Live capture with Scapy has not been tested.
+6. Limitations
+• Brute force is inferred from connection attempts, not failed logins.
+• Slow scans, UDP scans and IPv6 are not detected.
+• Capture normally sees only this computer&#x27;s traffic unless a mirror (SPAN) port is used.
+• The dashboard has no login and is only reachable from this computer.
+• SQLite is used in place of MySQL or MongoDB.
+</pre></section>
+<section class="page"><div class="page-label">Page 3 of 10</div><pre class="source">3
+Appendix: source code
+app.py
+&quot;&quot;&quot;NetGuard: network monitoring and intrusion detection dashboard.&quot;&quot;&quot;
+import argparse
+import csv
+import io
+import logging
+import os
+import threading
+from flask import Flask, Response, jsonify, render_template, request
+from ids.detector import Detector
+from ids.sources import run_demo, run_live
+from ids.storage import Storage
+log = logging.getLogger(&quot;netguard&quot;)
+def create_app(storage, status):
+    app = Flask(__name__)
+    # Reject other Host headers, so another website cannot read your traffic logs.
+    app.config[&quot;TRUSTED_HOSTS&quot;] = [&quot;127.0.0.1&quot;, &quot;localhost&quot;]
+    @app.get(&quot;/&quot;)
+    def index():
+        return render_template(&quot;index.html&quot;)
+    @app.get(&quot;/api/data&quot;)
+    def data():
+        return jsonify(status=status, stats=storage.stats(), alerts=storage.alerts(50),
+                       packets=storage.packets(50, request.args.get(&quot;ip&quot;, &quot;&quot;).strip()))
+    @app.get(&quot;/export/alerts.csv&quot;)
+    def export():
+        out = io.StringIO()
+        writer = csv.DictWriter(out, [&quot;id&quot;, &quot;ts&quot;, &quot;rule&quot;, &quot;severity&quot;, &quot;src&quot;, &quot;dst&quot;, &quot;message&quot;])
+        writer.writeheader()
+        writer.writerows(storage.alerts(10_000))
+        return Response(out.getvalue(), mimetype=&quot;text/csv&quot;,
+                        headers={&quot;Content-Disposition&quot;: &quot;attachment; filename=alerts.csv&quot;})
+    return app
+def make_handler(detector, storage):
+    def handle(packet):
+        storage.add_packet(packet)
+        for alert in detector.process(packet):
+            storage.add_alert(alert)
+            log.warning(&quot;%s from %s: %s&quot;, alert.rule, alert.src, alert.message)
+    return handle
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument(&quot;--live&quot;, action=&quot;store_true&quot;, help=&quot;capture real traffic (needs sudo)&quot;)
+    ap.add_argument(&quot;--interface&quot;, help=&quot;network interface, e.g. eth0&quot;)
+    ap.add_argument(&quot;--watch&quot;, action=&quot;append&quot;, default=[], help=&quot;IP to watch (repeatable)&quot;)
+    ap.add_argument(&quot;--port&quot;, type=int, default=5000)
+    args = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format=&quot;%(asctime)s %(levelname)s %(message)s&quot;)
+    mode = &quot;live&quot; if args.live else &quot;demo&quot;
+    os.makedirs(&quot;data&quot;, exist_ok=True)
+    storage = Storage(f&quot;data/{mode}.db&quot;)
+    status = {&quot;mode&quot;: mode, &quot;error&quot;: &quot;&quot;}
+    handle = make_handler(Detector(watchlist=args.watch), storage)
+    def capture():
+        try:
+</pre></section>
+<section class="page"><div class="page-label">Page 4 of 10</div><pre class="source">4
+            run_live(handle, args.interface) if args.live else run_demo(handle)
+        except Exception as exc:  # show the reason on the dashboard
+            status[&quot;error&quot;] = f&quot;Capture stopped: {exc}&quot;
+            log.exception(&quot;Capture stopped&quot;)
+    threading.Thread(target=capture, daemon=True).start()
+    print(f&quot;\nDashboard: http://127.0.0.1:{args.port}  ({mode} mode)\n&quot;)
+    create_app(storage, status).run(host=&quot;127.0.0.1&quot;, port=args.port)
+if __name__ == &quot;__main__&quot;:
+    main()
+ids/detector.py
+&quot;&quot;&quot;Rule-based detection. No network or database code here, so it is easy to test.&quot;&quot;&quot;
+from collections import defaultdict, deque
+from dataclasses import dataclass
+@dataclass
+class Packet:
+    ts: float
+    src: str
+    dst: str
+    proto: str          # &quot;TCP&quot;, &quot;UDP&quot;, &quot;ICMP&quot; or &quot;OTHER&quot;
+    sport: int = 0
+    dport: int = 0
+    flags: str = &quot;&quot;     # TCP flags, e.g. &quot;S&quot;, &quot;SA&quot;
+    length: int = 0
+@dataclass
+class Alert:
+    ts: float
+    rule: str
+    severity: str
+    src: str
+    dst: str
+    message: str
+AUTH_PORTS = {21: &quot;FTP&quot;, 22: &quot;SSH&quot;, 23: &quot;Telnet&quot;, 3389: &quot;RDP&quot;}
+class Detector:
+    def __init__(self, scan_ports=15, scan_window=10, brute_attempts=8,
+                 brute_window=60, cooldown=60, watchlist=()):
+        self.scan_ports, self.scan_window = scan_ports, scan_window
+        self.brute_attempts, self.brute_window = brute_attempts, brute_window
+        self.cooldown = cooldown
+        self.watchlist = set(watchlist)
+        self._scan = defaultdict(deque)    # (src, dst) -&gt; (ts, port)
+        self._brute = defaultdict(deque)   # (src, dst, port) -&gt; (ts, source port)
+        self._last_alert = {}
+        self._last_prune = 0.0
+    def process(self, p):
+        self._prune(p.ts)
+        alerts = []
+        if p.src in self.watchlist:
+            self._raise(alerts, p, &quot;Watchlisted IP&quot;, &quot;medium&quot;, (p.src,),
+                        f&quot;Traffic seen from watchlisted address {p.src}&quot;)
+        # Only new connection requests (SYN without ACK) count.
+        if p.proto != &quot;TCP&quot; or &quot;S&quot; not in p.flags or &quot;A&quot; in p.flags:
+            return alerts
+        seen = self._scan[(p.src, p.dst)]
+        seen.append((p.ts, p.dport))
+        self._expire(seen, p.ts - self.scan_window)
+        ports = {port for _, port in seen}
+        if len(ports) &gt;= self.scan_ports:
+            self._raise(alerts, p, &quot;Port scan&quot;, &quot;high&quot;, (p.src, p.dst),
+                        f&quot;{len(ports)} different ports probed within {self.scan_window}s&quot;)
+</pre></section>
+<section class="page"><div class="page-label">Page 5 of 10</div><pre class="source">5
+        if p.dport in AUTH_PORTS:
+            tries = self._brute[(p.src, p.dst, p.dport)]
+            # A retransmitted SYN reuses its source port: count it once.
+            if all(sport != p.sport for _, sport in tries):
+                tries.append((p.ts, p.sport))
+            self._expire(tries, p.ts - self.brute_window)
+            if len(tries) &gt;= self.brute_attempts:
+                self._raise(alerts, p, &quot;Brute force&quot;, &quot;high&quot;, (p.src, p.dst, p.dport),
+                            f&quot;{len(tries)} {AUTH_PORTS[p.dport]} connection attempts &quot;
+                            f&quot;within {self.brute_window}s&quot;)
+        return alerts
+    def _raise(self, alerts, p, rule, severity, key, message):
+        key = (rule,) + key
+        last = self._last_alert.get(key)
+        if last is None or p.ts - last &gt;= self.cooldown:
+            self._last_alert[key] = p.ts
+            alerts.append(Alert(p.ts, rule, severity, p.src, p.dst, message))
+    @staticmethod
+    def _expire(q, cutoff):
+        while q and q[0][0] &lt; cutoff:
+            q.popleft()
+    def _prune(self, now):
+        &quot;&quot;&quot;Forget idle hosts so memory does not grow for ever.&quot;&quot;&quot;
+        if now - self._last_prune &lt; 60:
+            return
+        self._last_prune = now
+        for table, window in ((self._scan, self.scan_window), (self._brute, self.brute_window)):
+            for key in [k for k, q in table.items() if not q or q[-1][0] &lt; now - window]:
+                del table[key]
+        for key in [k for k, t in self._last_alert.items() if now - t &gt;= self.cooldown]:
+            del self._last_alert[key]
+ids/sources.py
+&quot;&quot;&quot;Packet sources: live capture with Scapy, or simulated traffic for demos.&quot;&quot;&quot;
+import random
+import time
+from .detector import Packet
+SERVER = &quot;192.168.1.10&quot;
+def normal_packet(ts):
+    proto = random.choices([&quot;TCP&quot;, &quot;UDP&quot;, &quot;ICMP&quot;], [75, 20, 5])[0]
+    return Packet(ts, f&quot;192.168.1.{random.randint(20, 40)}&quot;, SERVER, proto,
+                  random.randint(1024, 65535) if proto != &quot;ICMP&quot; else 0,
+                  random.choice([80, 443, 53]) if proto != &quot;ICMP&quot; else 0,
+                  random.choice([&quot;A&quot;, &quot;PA&quot;, &quot;S&quot;]) if proto == &quot;TCP&quot; else &quot;&quot;,
+                  random.randint(60, 1500))
+def port_scan(ts, attacker=&quot;203.0.113.50&quot;):
+    return [Packet(ts + i * 0.05, attacker, SERVER, &quot;TCP&quot;, 40000, port, &quot;S&quot;, 60)
+            for i, port in enumerate(range(20, 50))]
+def brute_force(ts, attacker=&quot;198.51.100.23&quot;):
+    return [Packet(ts + i * 0.5, attacker, SERVER, &quot;TCP&quot;, 50000 + i, 22, &quot;S&quot;, 60)
+            for i in range(12)]
+def run_demo(handle):
+    &quot;&quot;&quot;Feed made-up traffic to handle(). Nothing is sent on the network.&quot;&quot;&quot;
+    next_attack, attack = time.time() + 5, port_scan
+    while True:
+        now = time.time()
+        for _ in range(random.randint(1, 6)):
+            handle(normal_packet(now))
+        if now &gt;= next_attack:
+            for p in attack(now):
+                p.ts = time.time()
+</pre></section>
+<section class="page"><div class="page-label">Page 6 of 10</div><pre class="source">6
+                handle(p)
+                time.sleep(0.05)
+            attack = brute_force if attack is port_scan else port_scan
+            next_attack = time.time() + 45
+        time.sleep(0.5)
+def convert(pkt):
+    &quot;&quot;&quot;Turn a Scapy packet into our Packet (headers only, never the contents).&quot;&quot;&quot;
+    from scapy.all import ICMP, IP, TCP, UDP
+    if IP not in pkt:
+        return None
+    p = Packet(float(pkt.time), pkt[IP].src, pkt[IP].dst, &quot;OTHER&quot;, length=len(pkt))
+    if TCP in pkt:
+        p.proto, p.sport, p.dport = &quot;TCP&quot;, pkt[TCP].sport, pkt[TCP].dport
+        p.flags = str(pkt[TCP].flags)
+    elif UDP in pkt:
+        p.proto, p.sport, p.dport = &quot;UDP&quot;, pkt[UDP].sport, pkt[UDP].dport
+    elif ICMP in pkt:
+        p.proto = &quot;ICMP&quot;
+    return p
+def run_live(handle, interface=None):
+    from scapy.all import sniff
+    def on_packet(raw):
+        p = convert(raw)
+        if p:
+            handle(p)
+    sniff(iface=interface, prn=on_packet, store=False)
+ids/storage.py
+&quot;&quot;&quot;SQLite storage for traffic logs and alerts.&quot;&quot;&quot;
+import sqlite3
+import threading
+import time
+from dataclasses import astuple
+class Storage:
+    MAX_PACKETS = 50_000
+    def __init__(self, path=&quot;:memory:&quot;):
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(&quot;&quot;&quot;
+            CREATE TABLE IF NOT EXISTS packets(id INTEGER PRIMARY KEY, ts REAL, src TEXT,
+                dst TEXT, proto TEXT, sport INTEGER, dport INTEGER, flags TEXT, length INTEGER);
+            CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY, ts REAL, rule TEXT,
+                severity TEXT, src TEXT, dst TEXT, message TEXT);
+            CREATE INDEX IF NOT EXISTS packets_ts ON packets(ts);
+        &quot;&quot;&quot;)
+        self._pending = 0
+        self._last_commit = time.time()
+    def add_packet(self, p):
+        with self.lock:
+            cur = self.db.execute(
+                &quot;INSERT INTO packets(ts,src,dst,proto,sport,dport,flags,length) &quot;
+                &quot;VALUES(?,?,?,?,?,?,?,?)&quot;, astuple(p))
+            self._pending += 1
+            if self._pending &gt;= 200 or time.time() - self._last_commit &gt; 1:
+                self.db.execute(&quot;DELETE FROM packets WHERE id &lt;= ?&quot;,
+                                (cur.lastrowid - self.MAX_PACKETS,))
+                self._commit()
+    def add_alert(self, a):
+        with self.lock:
+            self.db.execute(&quot;INSERT INTO alerts(ts,rule,severity,src,dst,message) &quot;
+                            &quot;VALUES(?,?,?,?,?,?)&quot;, astuple(a))
+            self._commit()
+</pre></section>
+<section class="page"><div class="page-label">Page 7 of 10</div><pre class="source">7
+    def _commit(self):
+        self.db.commit()
+        self._pending = 0
+        self._last_commit = time.time()
+    def _query(self, sql, args=()):
+        with self.lock:
+            return [dict(r) for r in self.db.execute(sql, args)]
+    def alerts(self, limit=100):
+        return self._query(&quot;SELECT * FROM alerts ORDER BY id DESC LIMIT ?&quot;, (limit,))
+    def packets(self, limit=100, ip=&quot;&quot;):
+        where, args = (&quot;WHERE src=? OR dst=?&quot;, (ip, ip)) if ip else (&quot;&quot;, ())
+        return self._query(f&quot;SELECT * FROM packets {where} ORDER BY id DESC LIMIT ?&quot;,
+                           args + (limit,))
+    def stats(self, now=None):
+        now = int(now or time.time())
+        since = now - 59
+        per_second = {r[&quot;s&quot;]: r[&quot;n&quot;] for r in self._query(
+            &quot;SELECT CAST(ts AS INTEGER) s, COUNT(*) n FROM packets WHERE ts&gt;=? GROUP BY s&quot;, (since,))}
+        return {
+            &quot;packets&quot;: self._query(&quot;SELECT COUNT(*) n FROM packets&quot;)[0][&quot;n&quot;],
+            &quot;alerts&quot;: self._query(&quot;SELECT COUNT(*) n FROM alerts&quot;)[0][&quot;n&quot;],
+            &quot;high&quot;: self._query(&quot;SELECT COUNT(*) n FROM alerts WHERE severity=&#x27;high&#x27;&quot;)[0][&quot;n&quot;],
+            &quot;timeline&quot;: [per_second.get(s, 0) for s in range(since, now + 1)],
+            &quot;protocols&quot;: self._query(
+                &quot;SELECT proto, COUNT(*) n FROM packets GROUP BY proto ORDER BY n DESC&quot;),
+            &quot;talkers&quot;: self._query(
+                &quot;SELECT src, COUNT(*) n FROM packets GROUP BY src ORDER BY n DESC LIMIT 5&quot;),
+        }
+templates/index.html
+&lt;!doctype html&gt;
+&lt;html lang=&quot;en&quot;&gt;
+&lt;head&gt;
+&lt;meta charset=&quot;utf-8&quot;&gt;
+&lt;meta name=&quot;viewport&quot; content=&quot;width=device-width, initial-scale=1&quot;&gt;
+&lt;title&gt;NetGuard&lt;/title&gt;
+&lt;link rel=&quot;stylesheet&quot; href=&quot;{{ url_for(&#x27;static&#x27;, filename=&#x27;style.css&#x27;) }}&quot;&gt;
+&lt;/head&gt;
+&lt;body&gt;
+&lt;header&gt;
+  &lt;h1&gt;NetGuard &lt;span id=&quot;mode&quot;&gt;&lt;/span&gt;&lt;/h1&gt;
+  &lt;div&gt;&lt;button id=&quot;notify&quot;&gt;Enable notifications&lt;/button&gt; &lt;a href=&quot;/export/alerts.csv&quot;&gt;Export 
+    alerts&lt;/a&gt;&lt;/div&gt;
+&lt;/header&gt;
+&lt;main&gt;
+  &lt;p id=&quot;banner&quot; hidden&gt;&lt;/p&gt;
+  &lt;section class=&quot;cards&quot;&gt;
+    &lt;div&gt;&lt;b id=&quot;packets&quot;&gt;0&lt;/b&gt;Packets logged&lt;/div&gt;
+    &lt;div&gt;&lt;b id=&quot;alertCount&quot;&gt;0&lt;/b&gt;Alerts&lt;/div&gt;
+    &lt;div&gt;&lt;b id=&quot;high&quot;&gt;0&lt;/b&gt;High severity&lt;/div&gt;
+  &lt;/section&gt;
+  &lt;section&gt;
+    &lt;h2&gt;Packets per second (last 60s)&lt;/h2&gt;
+    &lt;svg id=&quot;chart&quot; viewBox=&quot;0 0 600 100&quot; preserveAspectRatio=&quot;none&quot; role=&quot;img&quot; aria-label=&quot;Packets per 
+    second&quot;&gt;&lt;/svg&gt;
+    &lt;small id=&quot;peak&quot;&gt;&lt;/small&gt;
+  &lt;/section&gt;
+  &lt;section class=&quot;two&quot;&gt;
+    &lt;div&gt;&lt;h2&gt;Protocols&lt;/h2&gt;&lt;table&gt;&lt;tbody id=&quot;protocols&quot;&gt;&lt;/tbody&gt;&lt;/table&gt;&lt;/div&gt;
+    &lt;div&gt;&lt;h2&gt;Top sources&lt;/h2&gt;&lt;table&gt;&lt;tbody id=&quot;talkers&quot;&gt;&lt;/tbody&gt;&lt;/table&gt;&lt;/div&gt;
+  &lt;/section&gt;
+  &lt;section&gt;
+    &lt;h2&gt;Alerts&lt;/h2&gt;
+    &lt;div class=&quot;scroll&quot;&gt;&lt;table&gt;&lt;thead&gt;&lt;tr&gt;&lt;th&gt;Time&lt;/th&gt;&lt;th&gt;Severity&lt;/th&gt;&lt;th&gt;Type&lt;/th&gt;&lt;th&gt;Source&lt;/th&gt;&lt;th&gt;Targ
+    et&lt;/th&gt;&lt;th&gt;Detail&lt;/th&gt;&lt;/tr&gt;&lt;/thead&gt;&lt;tbody id=&quot;alerts&quot;&gt;&lt;/tbody&gt;&lt;/table&gt;&lt;/div&gt;
+  &lt;/section&gt;
+  &lt;section&gt;
+    &lt;h2&gt;Traffic log&lt;/h2&gt;
+    &lt;input id=&quot;ip&quot; placeholder=&quot;Filter by exact IP address&quot; aria-label=&quot;Filter by IP&quot;&gt;
+    &lt;div class=&quot;scroll&quot;&gt;&lt;table&gt;&lt;thead&gt;&lt;tr&gt;&lt;th&gt;Time&lt;/th&gt;&lt;th&gt;Source&lt;/th&gt;&lt;th&gt;Destination&lt;/th&gt;&lt;th&gt;Protocol&lt;/th&gt;&lt;
+</pre></section>
+<section class="page"><div class="page-label">Page 8 of 10</div><pre class="source">8
+    th&gt;Port&lt;/th&gt;&lt;th&gt;Bytes&lt;/th&gt;&lt;/tr&gt;&lt;/thead&gt;&lt;tbody id=&quot;log&quot;&gt;&lt;/tbody&gt;&lt;/table&gt;&lt;/div&gt;
+  &lt;/section&gt;
+&lt;/main&gt;
+&lt;script src=&quot;{{ url_for(&#x27;static&#x27;, filename=&#x27;app.js&#x27;) }}&quot;&gt;&lt;/script&gt;
+&lt;/body&gt;
+&lt;/html&gt;
+static/app.js
+const $ = id =&gt; document.getElementById(id);
+const time = ts =&gt; new Date(ts * 1000).toLocaleTimeString();
+let lastAlert = null;
+// textContent only: network data is never inserted as HTML.
+function rows(id, data, empty) {
+  const body = $(id);
+  body.replaceChildren();
+  if (!data.length &amp;&amp; empty) data = [[empty]];
+  for (const cells of data) {
+    const tr = body.insertRow();
+    for (const value of cells) {
+      const td = tr.insertCell();
+      td.textContent = value;
+      if (value === &quot;high&quot; || value === &quot;medium&quot;) td.className = value;
+    }
+  }
+}
+function chart(values) {
+  const max = Math.max(1, ...values);
+  $(&quot;chart&quot;).replaceChildren(...values.map((v, i) =&gt; {
+    const r = document.createElementNS(&quot;http://www.w3.org/2000/svg&quot;, &quot;rect&quot;);
+    r.setAttribute(&quot;x&quot;, i * 10); r.setAttribute(&quot;width&quot;, 8);
+    r.setAttribute(&quot;y&quot;, 100 - v / max * 100); r.setAttribute(&quot;height&quot;, v / max * 100);
+    return r;
+  }));
+  $(&quot;peak&quot;).textContent = `Peak: ${max} packets/s`;
+}
+function banner(text) { $(&quot;banner&quot;).textContent = text; $(&quot;banner&quot;).hidden = !text; }
+async function refresh() {
+  try {
+    const res = await fetch(&quot;/api/data?ip=&quot; + encodeURIComponent($(&quot;ip&quot;).value));
+    if (!res.ok) throw new Error(res.status);
+    const d = await res.json();
+    $(&quot;mode&quot;).textContent = d.status.mode;
+    $(&quot;packets&quot;).textContent = d.stats.packets;
+    $(&quot;alertCount&quot;).textContent = d.stats.alerts;
+    $(&quot;high&quot;).textContent = d.stats.high;
+    chart(d.stats.timeline);
+    rows(&quot;protocols&quot;, d.stats.protocols.map(p =&gt; [p.proto, p.n]));
+    rows(&quot;talkers&quot;, d.stats.talkers.map(t =&gt; [t.src, t.n]));
+    rows(&quot;alerts&quot;, d.alerts.map(a =&gt; [time(a.ts), a.severity, a.rule, a.src, a.dst, a.message]), &quot;No alerts 
+    yet&quot;);
+    rows(&quot;log&quot;, d.packets.map(p =&gt; [time(p.ts), p.src, p.dst, p.proto, p.dport || &quot;-&quot;, p.length]), &quot;No 
+    packets&quot;);
+    const newest = d.alerts[0];
+    const recent = newest &amp;&amp; Date.now() / 1000 - newest.ts &lt; 15;
+    banner(d.status.error || (recent ? `${newest.rule} from ${newest.src}: ${newest.message}` : &quot;&quot;));
+    const id = newest ? newest.id : 0;
+    if (lastAlert !== null &amp;&amp; id &gt; lastAlert &amp;&amp; window.Notification?.permission === &quot;granted&quot;)
+      new Notification(&quot;NetGuard: &quot; + newest.rule, { body: newest.src });
+    lastAlert = id;
+  } catch (e) {
+    banner(&quot;Cannot reach the NetGuard server.&quot;);
+  }
+  setTimeout(refresh, 2000);
+}
+$(&quot;notify&quot;).onclick = () =&gt; window.Notification?.requestPermission();
+refresh();
+</pre></section>
+<section class="page"><div class="page-label">Page 9 of 10</div><pre class="source">9
+static/style.css
+*{box-sizing:border-box}
+body{margin:0;background:#0f1720;color:#e6edf3;font:14px/1.5 system-ui,sans-serif}
+header{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;padding:12px 
+    24px;border-bottom:1px solid #263445}
+h1{font-size:20px;margin:0} h2{font-size:14px;margin:0 0 8px}
+#mode{font-size:11px;border:1px solid #5eead4;color:#5eead4;border-radius:10px;padding:2px 8px;text-
+    transform:uppercase}
+a{color:#7dd3fc;margin-left:12px}
+button,input{background:#1b2735;color:inherit;border:1px solid #34465c;border-radius:6px;padding:6px 10px}
+input{margin-bottom:8px;width:260px;max-width:100%}
+main{max-width:1100px;margin:auto;padding:16px;display:grid;gap:16px;grid-template-columns:minmax(0,1fr)}
+section:not(.cards),.cards div{background:#16202c;border:1px solid #263445;border-radius:10px;padding:14px}
+.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.cards b{display:block;font-size:28px}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:24px}
+#chart{width:100%;height:120px} #chart rect{fill:#38bdf8}
+.scroll{overflow:auto;max-height:320px}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:4px 8px;border-bottom:1px solid #263445;white-space:nowrap}
+.high{color:#f87171;font-weight:600} .medium{color:#fbbf24;font-weight:600}
+#banner{margin:0;padding:10px 14px;border-radius:8px;background:#7f1d1d}
+tests/test_netguard.py
+from app import create_app, make_handler
+from ids.detector import Detector, Packet
+from ids.sources import brute_force, normal_packet, port_scan
+from ids.storage import Storage
+def run(packets, **kw):
+    d = Detector(**kw)
+    return [a for p in packets for a in d.process(p)]
+def syn(ts, port, sport=40000, flags=&quot;S&quot;):
+    return Packet(ts, &quot;10.0.0.5&quot;, &quot;10.0.0.1&quot;, &quot;TCP&quot;, sport, port, flags, 60)
+def test_port_scan_detected_once():
+    assert [a.rule for a in run(port_scan(1000))] == [&quot;Port scan&quot;]
+def test_brute_force_detected_once():
+    assert [a.rule for a in run(brute_force(1000))] == [&quot;Brute force&quot;]
+def test_normal_traffic_has_no_alerts():
+    assert run([normal_packet(1000 + i * 0.1) for i in range(3000)]) == []
+def test_slow_probing_stays_below_window():
+    assert run([syn(1000 + i * 5, 100 + i) for i in range(30)]) == []
+def test_replies_and_retransmissions_ignored():
+    assert run([syn(1000, 100 + i, flags=&quot;SA&quot;) for i in range(30)]) == []
+    assert run([syn(1000 + i, 22, sport=5555) for i in range(20)]) == []
+def test_watchlist():
+    assert [a.rule for a in run([syn(1000, 80)], watchlist=[&quot;10.0.0.5&quot;])] == [&quot;Watchlisted IP&quot;]
+def test_logging_api_and_export():
+    storage = Storage()
+    handle = make_handler(Detector(), storage)
+    for p in port_scan(1000):
+        handle(p)
+    client = create_app(storage, {&quot;mode&quot;: &quot;demo&quot;, &quot;error&quot;: &quot;&quot;}).test_client()
+    data = client.get(&quot;/api/data&quot;).get_json()
+    assert data[&quot;stats&quot;][&quot;packets&quot;] == 30 and data[&quot;stats&quot;][&quot;alerts&quot;] == 1
+</pre></section>
+<section class="page"><div class="page-label">Page 10 of 10</div><pre class="source">10
+    assert client.get(&quot;/api/data?ip=1.2.3.4&quot;).get_json()[&quot;packets&quot;] == []
+    assert b&quot;Port scan&quot; in client.get(&quot;/export/alerts.csv&quot;).data
+    assert client.get(&quot;/api/data&quot;, headers={&quot;Host&quot;: &quot;evil.example&quot;}).status_code == 400
+requirements.txt
+Flask&gt;=3.1
+scapy&gt;=2.5      # only needed for --live
+pytest&gt;=8       # only needed for tests
+ids/__init__.py is an empty file.
+</pre></section>
+</main>
+<footer>Converted from the supplied NetGuard Project PDF.</footer>
+</body>
+</html>
